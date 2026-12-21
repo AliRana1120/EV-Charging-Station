@@ -1,0 +1,9 @@
+*.o
+*.out
+ev_station
+
+*~
+*.swp
+.DS_Store
+.vscode/
+.idea/
