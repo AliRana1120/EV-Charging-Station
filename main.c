@@ -257,8 +257,9 @@ int main(int argc, char **argv)
             int power;
             if (!read_int("Station electricity limit: ", &power))
                 break;
-            if (power <= 0) {
-                printf("Power limit must be positive.\n");
+            if (power < MIN_TOTAL_POWER) {
+                printf("The limit must be at least %d, so that every port gets enough power.\n",
+                       MIN_TOTAL_POWER);
                 break;
             }
             station.total_power = power;

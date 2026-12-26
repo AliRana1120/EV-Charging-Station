@@ -104,7 +104,20 @@ static int round_robin_turn_is_over(ChargingStation *station, Vehicle *v)
     return v->quantum_left <= 0;
 }
 
-/* Charge 1 unit per second until the vehicle is completed or paused. */
+/* Add this second's power. Every POWER_PER_UNIT collected gives 1 unit.
+ * collected_power is kept when the vehicle is paused, so even with a low
+ * budget every vehicle moves forward and finishes in the end. */
+static void charge_for_one_second(Vehicle *v)
+{
+    v->collected_power += v->allocated_power;
+
+    if (v->collected_power >= POWER_PER_UNIT) {
+        v->collected_power -= POWER_PER_UNIT;
+        v->remaining--;
+    }
+}
+
+/* Charge second by second until the vehicle is completed or paused. */
 static void charge_until_done_or_paused(ChargingStation *station, int index)
 {
     Vehicle *v = &station->vehicles[index];
@@ -122,7 +135,7 @@ static void charge_until_done_or_paused(ChargingStation *station, int index)
             continue;
         }
 
-        v->remaining--;
+        charge_for_one_second(v);
 
         if (v->remaining == 0) {
             complete_vehicle(station, index);
@@ -271,6 +284,7 @@ static void prepare_simulation(ChargingStation *station)
         Vehicle *v = &station->vehicles[i];
 
         v->remaining = v->charging_requirement;
+        v->collected_power = 0;
         v->waiting_time = 0;
         v->arrival_seq = i + 1;
         v->status = STATUS_IDLE;
