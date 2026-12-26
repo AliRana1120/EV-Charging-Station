@@ -25,7 +25,10 @@ typedef struct {
 } DemoVehicle;
 
 /* Wait for a lock, but give up after DEADLOCK_TIMEOUT seconds.
- * A normal pthread_mutex_lock() would wait forever in a deadlock. */
+ * A normal pthread_mutex_lock() would wait forever in a deadlock.
+ *
+ * The timeout does not detect a circular wait. It only knows that the wait was
+ * too long. Its job is to stop the program from hanging forever. */
 static int lock_with_timeout(pthread_mutex_t *lock)
 {
     struct timespec limit;
@@ -52,8 +55,8 @@ static void *demo_vehicle(void *arg)
         v->finished = 1;
         pthread_mutex_unlock(&v->second->lock);
     } else {
-        printf("Vehicle %s waited %d seconds for %s and gave up.\n",
-               v->name, DEADLOCK_TIMEOUT, v->second->name);
+        printf("Vehicle %s still has %s. It waited %d seconds for %s and gave up.\n",
+               v->name, v->first->name, DEADLOCK_TIMEOUT, v->second->name);
         /* Keep the first resource a little longer, so that the other vehicle
          * also reaches its time limit and we can see both were stuck. */
         sleep(1);
@@ -87,8 +90,11 @@ void run_deadlock_demo(void)
     DemoVehicle b = { "B", &power, &port, 0 };
 
     printf("\n--- Deadlock: the vehicles use a different order ---\n");
-    if (run_two_vehicles(&a, &b) < 2)
-        printf("DEADLOCK DETECTED: A and B were waiting for each other.\n");
+    if (run_two_vehicles(&a, &b) == 0) {
+        printf("DEADLOCK: A had PORT and needed POWER. B had POWER and needed PORT.\n");
+        printf("This circular wait comes from the different lock order.\n");
+        printf("The timeout did not prevent it. It only stopped an endless wait.\n");
+    }
 }
 
 /* Same order: both take PORT first. The vehicle without PORT holds nothing
@@ -100,5 +106,5 @@ void run_prevention_demo(void)
 
     printf("\n--- Prevention: both vehicles take PORT first, then POWER ---\n");
     if (run_two_vehicles(&a, &b) == 2)
-        printf("NO DEADLOCK: both vehicles finished.\n");
+        printf("NO DEADLOCK: the same lock order makes a circular wait impossible.\n");
 }
