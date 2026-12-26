@@ -7,13 +7,15 @@
 
 /* ---------- Connection to Section 3 (resource management) ----------
  *
- * These two functions are the only place where Section 4 uses Section 3.
- * If Section 3 changes, only these two functions need to be updated.
+ * The charging cycle and the display use Section 3 only through these
+ * functions. If Section 3 changes, only this block needs to be updated.
  *
  * Section 4 needs three functions from resource.h:
  *   allocate_resources()  shares the power between the charging vehicles
  *   release_port()        frees one port
  *   redistribute_power()  shares the power again after a vehicle leaves
+ *
+ * The last three functions only read values for the display.
  *
  * Rule: station->lock must be locked before calling them, because ports and
  * power are shared by all the threads.
@@ -21,11 +23,9 @@
 
 /* The scheduler already reserved a port with acquire_port() when it selected
  * this vehicle. We must not reserve a second one, so we only ask for power. */
-static void section3_get_port_and_power(ChargingStation *station, int index)
+static void section3_get_port_and_power(ChargingStation *station)
 {
     allocate_resources(station);
-    printf("[START] Vehicle %d has a port and %d power.\n",
-           station->vehicles[index].id, station->vehicles[index].allocated_power);
 }
 
 /* Change the vehicle's status before calling this, so that Section 3 does not
@@ -34,8 +34,21 @@ static void section3_release_port_and_power(ChargingStation *station, int index)
 {
     release_port(station, index);
     redistribute_power(station);
-    printf("[RELEASE] Vehicle %d gave back its port and power.\n",
-           station->vehicles[index].id);
+}
+
+static int section3_occupied_ports(const ChargingStation *station)
+{
+    return station->occupied_ports;
+}
+
+static int section3_power_in_use(const ChargingStation *station)
+{
+    return station->total_power - station->available_power;
+}
+
+static int section3_vehicle_power(const Vehicle *v)
+{
+    return v->allocated_power;
 }
 
 /* ---------- Step 2: the charging cycle of one vehicle ----------
@@ -59,20 +72,6 @@ static void wait_for_turn(ChargingStation *station, Vehicle *v)
 {
     while (v->status == STATUS_WAITING)
         pthread_cond_wait(&v->cond, &station->lock);
-}
-
-/* Example: [CHARGE] Vehicle 3  [#####-----]  50% | 4 of 8 units | power 25 */
-static void show_progress(const Vehicle *v)
-{
-    int charged = v->charging_requirement - v->remaining;
-    int percent = charged * 100 / v->charging_requirement;
-    int filled = percent * PROGRESS_BAR_WIDTH / 100;
-
-    printf("[CHARGE] Vehicle %-2d [", v->id);
-    for (int i = 0; i < PROGRESS_BAR_WIDTH; i++)
-        printf("%c", i < filled ? '#' : '-');
-    printf("] %3d%% | %d of %d units | power %d\n",
-           percent, charged, v->charging_requirement, v->allocated_power);
 }
 
 /* Go back to the waiting queue. The remaining charge is kept, so the vehicle
@@ -123,7 +122,6 @@ static void charge_until_done_or_paused(ChargingStation *station, int index)
         }
 
         v->remaining--;
-        show_progress(v);
 
         if (v->remaining == 0) {
             complete_vehicle(station, index);
@@ -149,11 +147,100 @@ void *charge_vehicle(void *arg)
      * per turn, until the vehicle is fully charged. */
     while (v->status != STATUS_COMPLETED) {
         wait_for_turn(station, v);
-        section3_get_port_and_power(station, index);
+        section3_get_port_and_power(station);
         charge_until_done_or_paused(station, index);
     }
 
     pthread_mutex_unlock(&station->lock);
+    return NULL;
+}
+
+/* ---------- Step 3: the live display ----------
+ *
+ * One display thread prints the station once per second. The other threads
+ * only change the data and print short event messages.
+ *
+ * The display keeps station->lock locked while it reads and prints one
+ * picture. This does two things:
+ *   1. The numbers match each other, because nothing changes in the middle.
+ *   2. The lines do not get mixed, because the other threads also hold the
+ *      lock when they print.
+ */
+
+/* Example:   Vehicle 3  [#####-----]  50% | 4 of 8 units | power 25 */
+static void show_progress(const Vehicle *v)
+{
+    int charged = v->charging_requirement - v->remaining;
+    int percent = charged * 100 / v->charging_requirement;
+    int filled = percent * PROGRESS_BAR_WIDTH / 100;
+
+    printf("  Vehicle %-3d [", v->id);
+    for (int i = 0; i < PROGRESS_BAR_WIDTH; i++)
+        printf("%c", i < filled ? '#' : '-');
+    printf("] %3d%% | %d of %d units | power %d%s\n",
+           percent, charged, v->charging_requirement,
+           section3_vehicle_power(v), v->is_emergency ? " | EMERGENCY" : "");
+}
+
+/* Print the IDs of all vehicles that have this status, on one line. */
+static void show_ids(const ChargingStation *station, const char *title, int status)
+{
+    int count = 0;
+
+    printf("%s", title);
+    for (int i = 0; i < station->total_vehicles; i++) {
+        const Vehicle *v = &station->vehicles[i];
+
+        if (v->status == status) {
+            printf(" %d%s", v->id, v->is_emergency ? "(E)" : "");
+            count++;
+        }
+    }
+    printf("%s\n", count == 0 ? " none" : "");
+}
+
+/* Print one picture of the station. The caller must hold station->lock. */
+static void show_station(const ChargingStation *station, int seconds)
+{
+    int occupied = section3_occupied_ports(station);
+
+    printf("---------------- %s | %d s ----------------\n",
+           policy_name(station->policy), seconds);
+    printf("Ports: %d occupied, %d free | Power: %d of %d in use\n",
+           occupied, MAX_PORTS - occupied,
+           section3_power_in_use(station), station->total_power);
+
+    printf("Charging:%s\n", occupied == 0 ? " none" : "");
+    for (int i = 0; i < station->total_vehicles; i++) {
+        if (station->vehicles[i].status == STATUS_CHARGING)
+            show_progress(&station->vehicles[i]);
+    }
+
+    show_ids(station, "Waiting:  ", STATUS_WAITING);
+    show_ids(station, "Completed:", STATUS_COMPLETED);
+    printf("\n");
+}
+
+/* The display thread: show the station every second until all are completed. */
+static void *display_thread(void *arg)
+{
+    ChargingStation *station = arg;
+    int all_completed = 0;
+
+    /* Start half a second late, so each picture is taken between two charging
+     * steps and not while the vehicles are changing. */
+    usleep(500000);
+
+    for (int seconds = 0; !all_completed; seconds++) {
+        pthread_mutex_lock(&station->lock);
+        show_station(station, seconds);
+        all_completed = station->completed_count >= station->total_vehicles;
+        pthread_mutex_unlock(&station->lock);
+
+        /* Sleep without the lock, so the vehicles can keep charging. */
+        if (!all_completed)
+            sleep(1);
+    }
     return NULL;
 }
 
@@ -250,6 +337,7 @@ static void add_emergency_vehicle(ChargingStation *station)
 void run_simulation(ChargingStation *station, int add_emergency)
 {
     pthread_t scheduler;
+    pthread_t display;
 
     prepare_simulation(station);
 
@@ -263,6 +351,11 @@ void run_simulation(ChargingStation *station, int add_emergency)
         exit(1);
     }
 
+    if (pthread_create(&display, NULL, display_thread, station) != 0) {
+        printf("Could not start the display thread. Closing the program.\n");
+        exit(1);
+    }
+
     if (add_emergency)
         add_emergency_vehicle(station);
 
@@ -270,6 +363,7 @@ void run_simulation(ChargingStation *station, int add_emergency)
     for (int i = 0; i < station->total_vehicles; i++)
         pthread_join(vehicle_threads[i], NULL);
     pthread_join(scheduler, NULL);
+    pthread_join(display, NULL);
 
     station->simulation_running = 0;
 }
