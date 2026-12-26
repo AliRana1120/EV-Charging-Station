@@ -3,6 +3,7 @@
 #include "scheduler.h"
 #include "resource.h"
 #include "charging.h"
+#include "deadlock.h"
 
 static void clear_input(void)
 {
@@ -46,6 +47,7 @@ static void print_menu(ChargingStation *station)
     printf("7. Show station status\n");
     printf("8. Start simulation\n");
     printf("9. Reset station\n");
+    printf("10. Deadlock demonstration\n");
     printf("0. Exit\n");
     printf("Choice: ");
 }
@@ -173,8 +175,13 @@ static void start_simulation(ChargingStation *station, int ask_emergency)
     printf("\nStarting %s with %d vehicles and %d ports...\n",
            policy_name(station->policy), station->total_vehicles, MAX_PORTS);
 
+    int registered = station->total_vehicles;
+
     run_simulation(station, inject_emergency);
     print_summary(station);
+
+    /* An emergency vehicle added during the run belongs only to that run. */
+    station->total_vehicles = registered;
 }
 
 static void reset_station(ChargingStation *station)
@@ -185,8 +192,19 @@ static void reset_station(ChargingStation *station)
     printf("Station reset.\n");
 }
 
+static void show_deadlock_demos(void)
+{
+    run_deadlock_demo();
+    run_prevention_demo();
+}
+
 static int run_demo(const char *policy_arg)
 {
+    if (strcmp(policy_arg, "deadlock") == 0) {
+        show_deadlock_demos();
+        return 0;
+    }
+
     ChargingStation station;
     init_station(&station);
     init_scheduler(&station);
@@ -257,8 +275,9 @@ int main(int argc, char **argv)
             int power;
             if (!read_int("Station electricity limit: ", &power))
                 break;
-            if (power <= 0) {
-                printf("Power limit must be positive.\n");
+            if (power < MIN_TOTAL_POWER) {
+                printf("The limit must be at least %d, so that every port gets enough power.\n",
+                       MIN_TOTAL_POWER);
                 break;
             }
             station.total_power = power;
@@ -274,6 +293,9 @@ int main(int argc, char **argv)
             break;
         case 9:
             reset_station(&station);
+            break;
+        case 10:
+            show_deadlock_demos();
             break;
         case 0:
             printf("Shutting down the charging station.\n");

@@ -13,10 +13,13 @@
 #define MAX_VEHICLES        15
 #define MAX_PORTS           4
 #define DEFAULT_POWER       100
+#define MAX_PORT_POWER      25
+#define MIN_TOTAL_POWER     20
+#define POWER_PER_UNIT      25
 #define TIME_QUANTUM        2
 #define AGING_INTERVAL      2
 #define EMERGENCY_PRIORITY  10
-#define MAX_SERVICE_LOG     128
+#define MAX_SERVICE_LOG     512
 
 typedef enum {
     POLICY_FIFO = 1,
@@ -40,6 +43,8 @@ typedef struct {
     int is_emergency;
     int status;
     int allocated_power;
+    int power_this_second;
+    int collected_power;
     int quantum_left;
     int preempted;
     int service_count;

@@ -8,9 +8,10 @@
 /* ---------- Connection to Section 3 (resource management) ----------
  *
  * The charging cycle and the display use Section 3 only through these
- * functions. If Section 3 changes, only this block needs to be updated.
+ * functions. prepare_simulation() also calls reset_resources() directly.
  *
- * Section 4 needs three functions from resource.h:
+ * Section 4 needs these functions from resource.h:
+ *   reset_resources()     resets the port and power numbers before a new run
  *   allocate_resources()  shares the power between the charging vehicles
  *   release_port()        frees one port
  *   redistribute_power()  shares the power again after a vehicle leaves
@@ -87,6 +88,7 @@ static void complete_vehicle(ChargingStation *station, int index)
     Vehicle *v = &station->vehicles[index];
 
     v->status = STATUS_COMPLETED;
+    v->preempted = 0;
     station->completed_count++;
     printf("[DONE] Vehicle %d finished charging.\n", v->id);
     section3_release_port_and_power(station, index);
@@ -103,28 +105,44 @@ static int round_robin_turn_is_over(ChargingStation *station, Vehicle *v)
     return v->quantum_left <= 0;
 }
 
-/* Charge 1 unit per second until the vehicle is completed or paused. */
+/* Add this second's power. Every POWER_PER_UNIT collected gives 1 unit.
+ * collected_power is kept when the vehicle is paused, so even with a low
+ * budget every vehicle moves forward and finishes in the end.
+ *
+ * Our share can change during the second, when a vehicle enters or leaves.
+ * power_this_second is the smallest share we had, so that together the
+ * vehicles never collect more power than the budget. */
+static void charge_for_one_second(Vehicle *v)
+{
+    v->collected_power += v->power_this_second;
+
+    if (v->collected_power >= POWER_PER_UNIT) {
+        v->collected_power -= POWER_PER_UNIT;
+        v->remaining--;
+    }
+}
+
+/* Charge second by second until the vehicle is completed or paused. */
 static void charge_until_done_or_paused(ChargingStation *station, int index)
 {
     Vehicle *v = &station->vehicles[index];
 
     while (v->status == STATUS_CHARGING) {
+        v->power_this_second = section3_vehicle_power(v);
+
         /* Unlock while sleeping. If we kept the lock, no other vehicle could
          * charge during this second. */
         pthread_mutex_unlock(&station->lock);
         sleep(1);
         pthread_mutex_lock(&station->lock);
 
-        if (v->preempted) {
-            /* An emergency vehicle needs this port. */
-            pause_vehicle(station, index);
-            continue;
-        }
-
-        v->remaining--;
+        charge_for_one_second(v);
 
         if (v->remaining == 0) {
             complete_vehicle(station, index);
+        } else if (v->preempted) {
+            /* An emergency vehicle needs this port. */
+            pause_vehicle(station, index);
         } else if (round_robin_turn_is_over(station, v)) {
             printf("[RR] Vehicle %d used its turn and will continue later.\n", v->id);
             pause_vehicle(station, index);
@@ -260,21 +278,20 @@ static void prepare_simulation(ChargingStation *station)
     pthread_mutex_lock(&station->lock);
 
     station->completed_count = 0;
-    station->occupied_ports = 0;
     station->service_log_count = 0;
     station->rr_cursor = 0;
-    station->available_power = station->total_power;
     station->arrival_counter = station->total_vehicles;
     station->simulation_running = 1;
+    reset_resources(station);
 
     for (int i = 0; i < station->total_vehicles; i++) {
         Vehicle *v = &station->vehicles[i];
 
         v->remaining = v->charging_requirement;
+        v->collected_power = 0;
         v->waiting_time = 0;
         v->arrival_seq = i + 1;
         v->status = STATUS_IDLE;
-        v->allocated_power = 0;
         v->preempted = 0;
         v->service_count = 0;
         v->effective_priority = v->priority;
@@ -327,6 +344,8 @@ static void add_emergency_vehicle(ChargingStation *station)
                                EMERGENCY_PRIORITY, 1);
     else
         printf("All vehicles already finished, so no emergency vehicle was added.\n");
+    if (index >= 0)
+        station->vehicles[index].collected_power = 0;
     pthread_mutex_unlock(&station->lock);
 
     if (index >= 0)
