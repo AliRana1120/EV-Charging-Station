@@ -110,15 +110,11 @@ static int round_robin_turn_is_over(ChargingStation *station, Vehicle *v)
  * budget every vehicle moves forward and finishes in the end.
  *
  * Our share can change during the second, when a vehicle enters or leaves.
- * We count the smaller share, so that the vehicles do not collect more power
- * than the budget. */
-static void charge_for_one_second(Vehicle *v, int power_at_start)
+ * power_this_second is the smallest share we had, so that together the
+ * vehicles never collect more power than the budget. */
+static void charge_for_one_second(Vehicle *v)
 {
-    int power = section3_vehicle_power(v);
-
-    if (power_at_start < power)
-        power = power_at_start;
-    v->collected_power += power;
+    v->collected_power += v->power_this_second;
 
     if (v->collected_power >= POWER_PER_UNIT) {
         v->collected_power -= POWER_PER_UNIT;
@@ -132,7 +128,7 @@ static void charge_until_done_or_paused(ChargingStation *station, int index)
     Vehicle *v = &station->vehicles[index];
 
     while (v->status == STATUS_CHARGING) {
-        int power_at_start = section3_vehicle_power(v);
+        v->power_this_second = section3_vehicle_power(v);
 
         /* Unlock while sleeping. If we kept the lock, no other vehicle could
          * charge during this second. */
@@ -140,7 +136,7 @@ static void charge_until_done_or_paused(ChargingStation *station, int index)
         sleep(1);
         pthread_mutex_lock(&station->lock);
 
-        charge_for_one_second(v, power_at_start);
+        charge_for_one_second(v);
 
         if (v->remaining == 0) {
             complete_vehicle(station, index);

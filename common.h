@@ -43,6 +43,7 @@ typedef struct {
     int is_emergency;
     int status;
     int allocated_power;
+    int power_this_second;
     int collected_power;
     int quantum_left;
     int preempted;

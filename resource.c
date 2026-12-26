@@ -82,6 +82,9 @@ void redistribute_power(ChargingStation *station)
             leftover--;
         if (v->allocated_power > MAX_PORT_POWER)
             v->allocated_power = MAX_PORT_POWER;
+        /* Remember the smallest share of this second (see charging.c). */
+        if (v->allocated_power < v->power_this_second)
+            v->power_this_second = v->allocated_power;
         station->available_power -= v->allocated_power;
     }
 }
