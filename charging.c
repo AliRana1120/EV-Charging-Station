@@ -3,116 +3,158 @@
 #include "resource.h"
 #include "scheduler.h"
 
+#define PROGRESS_BAR_WIDTH 10
+
+/* ---------- Connection to Section 3 (resource management) ----------
+ *
+ * These two functions are the only place where Section 4 uses Section 3.
+ * If Section 3 changes, only these two functions need to be updated.
+ *
+ * Section 4 needs three functions from resource.h:
+ *   allocate_resources()  shares the power between the charging vehicles
+ *   release_port()        frees one port
+ *   redistribute_power()  shares the power again after a vehicle leaves
+ *
+ * Rule: station->lock must be locked before calling them, because ports and
+ * power are shared by all the threads.
+ */
+
+/* The scheduler already reserved a port with acquire_port() when it selected
+ * this vehicle. We must not reserve a second one, so we only ask for power. */
+static void section3_get_port_and_power(ChargingStation *station, int index)
+{
+    allocate_resources(station);
+    printf("[START] Vehicle %d has a port and %d power.\n",
+           station->vehicles[index].id, station->vehicles[index].allocated_power);
+}
+
+/* Change the vehicle's status before calling this, so that Section 3 does not
+ * count it as a charging vehicle when it shares the power again. */
+static void section3_release_port_and_power(ChargingStation *station, int index)
+{
+    release_port(station, index);
+    redistribute_power(station);
+    printf("[RELEASE] Vehicle %d gave back its port and power.\n",
+           station->vehicles[index].id);
+}
+
+/* ---------- Step 2: the charging cycle of one vehicle ----------
+ *
+ * All vehicle threads and the scheduler thread use the same station data.
+ * Without the lock, two threads could change it at the same time and one
+ * change could be lost. So every function here runs with station->lock locked.
+ */
+
+/* What a new thread needs to know: the station and its own vehicle. */
 typedef struct {
     ChargingStation *station;
-    int vehicle_id;
+    int index;
 } ChargeArg;
 
-static int vehicle_index_by_id_locked(ChargingStation *station, int id)
+/* Sleep until the scheduler changes our status from WAITING to CHARGING.
+ * pthread_cond_wait() unlocks the lock while sleeping and locks it again
+ * before returning. The loop checks the status again after every wake-up,
+ * because a thread can sometimes wake up without being selected. */
+static void wait_for_turn(ChargingStation *station, Vehicle *v)
 {
-    for (int i = 0; i < station->total_vehicles; i++) {
-        if (station->vehicles[i].id == id)
-            return i;
-    }
-    return -1;
+    while (v->status == STATUS_WAITING)
+        pthread_cond_wait(&v->cond, &station->lock);
 }
 
+/* Example: [CHARGE] Vehicle 3  [#####-----]  50% | 4 of 8 units | power 25 */
+static void show_progress(const Vehicle *v)
+{
+    int charged = v->charging_requirement - v->remaining;
+    int percent = charged * 100 / v->charging_requirement;
+    int filled = percent * PROGRESS_BAR_WIDTH / 100;
+
+    printf("[CHARGE] Vehicle %-2d [", v->id);
+    for (int i = 0; i < PROGRESS_BAR_WIDTH; i++)
+        printf("%c", i < filled ? '#' : '-');
+    printf("] %3d%% | %d of %d units | power %d\n",
+           percent, charged, v->charging_requirement, v->allocated_power);
+}
+
+/* Go back to the waiting queue. The remaining charge is kept, so the vehicle
+ * continues from the same point when it is selected again. */
+static void pause_vehicle(ChargingStation *station, int index)
+{
+    requeue_vehicle(station, index);
+    section3_release_port_and_power(station, index);
+}
+
+static void complete_vehicle(ChargingStation *station, int index)
+{
+    Vehicle *v = &station->vehicles[index];
+
+    v->status = STATUS_COMPLETED;
+    station->completed_count++;
+    printf("[DONE] Vehicle %d finished charging.\n", v->id);
+    section3_release_port_and_power(station, index);
+}
+
+/* In Round Robin a vehicle may only charge for TIME_QUANTUM seconds per turn.
+ * FIFO and Priority have no such limit. */
+static int round_robin_turn_is_over(ChargingStation *station, Vehicle *v)
+{
+    if (station->policy != POLICY_ROUND_ROBIN)
+        return 0;
+
+    v->quantum_left--;
+    return v->quantum_left <= 0;
+}
+
+/* Charge 1 unit per second until the vehicle is completed or paused. */
+static void charge_until_done_or_paused(ChargingStation *station, int index)
+{
+    Vehicle *v = &station->vehicles[index];
+
+    while (v->status == STATUS_CHARGING) {
+        /* Unlock while sleeping. If we kept the lock, no other vehicle could
+         * charge during this second. */
+        pthread_mutex_unlock(&station->lock);
+        sleep(1);
+        pthread_mutex_lock(&station->lock);
+
+        if (v->preempted) {
+            /* An emergency vehicle needs this port. */
+            pause_vehicle(station, index);
+            continue;
+        }
+
+        v->remaining--;
+        show_progress(v);
+
+        if (v->remaining == 0) {
+            complete_vehicle(station, index);
+        } else if (round_robin_turn_is_over(station, v)) {
+            printf("[RR] Vehicle %d used its turn and will continue later.\n", v->id);
+            pause_vehicle(station, index);
+        }
+    }
+}
+
+/* The vehicle thread: one vehicle's visit to the station. */
 void *charge_vehicle(void *arg)
 {
-    ChargeArg *charge_arg = (ChargeArg *)arg;
+    ChargeArg *charge_arg = arg;
     ChargingStation *station = charge_arg->station;
-    int vehicle_id = charge_arg->vehicle_id;
-    free(charge_arg);
-
-    int index;
+    int index = charge_arg->index;
+    Vehicle *v = &station->vehicles[index];
 
     pthread_mutex_lock(&station->lock);
-    index = vehicle_index_by_id_locked(station, vehicle_id);
-    if (index < 0) {
-        pthread_mutex_unlock(&station->lock);
-        return NULL;
-    }
     enqueue_vehicle(station, index);
-    pthread_mutex_unlock(&station->lock);
 
-    while (1) {
-        pthread_mutex_lock(&station->lock);
-        Vehicle *v = &station->vehicles[index];
-
-        while (v->status == STATUS_WAITING)
-            pthread_cond_wait(&v->cond, &station->lock);
-
-        if (v->status == STATUS_COMPLETED) {
-            pthread_mutex_unlock(&station->lock);
-            break;
-        }
-
-        pthread_mutex_unlock(&station->lock);
-
-        while (1) {
-            sleep(1);
-
-            pthread_mutex_lock(&station->lock);
-            v = &station->vehicles[index];
-
-            if (v->preempted) {
-                release_port(station, index);
-                requeue_vehicle(station, index);
-                redistribute_power(station);
-                pthread_mutex_unlock(&station->lock);
-                break;
-            }
-
-            if (v->status != STATUS_CHARGING) {
-                pthread_mutex_unlock(&station->lock);
-                break;
-            }
-
-            if (v->remaining > 0)
-                v->remaining -= 1;
-
-            printf("[CHARGE] Vehicle %d charged 1 unit | remaining %d | power %d\n",
-                   v->id, v->remaining, v->allocated_power);
-
-            if (v->remaining <= 0) {
-                v->remaining = 0;
-                v->status = STATUS_COMPLETED;
-                release_port(station, index);
-                station->completed_count++;
-                printf("[DONE] Vehicle %d finished charging.\n", v->id);
-                redistribute_power(station);
-                pthread_mutex_unlock(&station->lock);
-                return NULL;
-            }
-
-            if (station->policy == POLICY_ROUND_ROBIN) {
-                v->quantum_left--;
-                if (v->quantum_left <= 0) {
-                    printf("[RR] Vehicle %d used its quantum and returned to the waiting queue.\n",
-                           v->id);
-                    release_port(station, index);
-                    requeue_vehicle(station, index);
-                    redistribute_power(station);
-                    pthread_mutex_unlock(&station->lock);
-                    break;
-                }
-            }
-
-            pthread_mutex_unlock(&station->lock);
-        }
+    /* FIFO and Priority normally go around once. Round Robin goes around once
+     * per turn, until the vehicle is fully charged. */
+    while (v->status != STATUS_COMPLETED) {
+        wait_for_turn(station, v);
+        section3_get_port_and_power(station, index);
+        charge_until_done_or_paused(station, index);
     }
 
+    pthread_mutex_unlock(&station->lock);
     return NULL;
-}
-
-void *make_charge_arg(ChargingStation *station, int vehicle_id)
-{
-    ChargeArg *arg = malloc(sizeof(*arg));
-    if (!arg)
-        return NULL;
-    arg->station = station;
-    arg->vehicle_id = vehicle_id;
-    return arg;
 }
 
 /* ---------- Step 1: create the vehicle threads and wait for them ---------- */
@@ -121,8 +163,9 @@ void *make_charge_arg(ChargingStation *station, int vehicle_id)
 #define EMERGENCY_ID           99
 #define EMERGENCY_REQUIREMENT  4
 
-/* vehicle_threads[i] is the thread of station->vehicles[i]. */
+/* vehicle_threads[i] and charge_args[i] belong to station->vehicles[i]. */
 static pthread_t vehicle_threads[MAX_VEHICLES];
+static ChargeArg charge_args[MAX_VEHICLES];
 
 /* Put every vehicle back to its starting values before a new run. */
 static void prepare_simulation(ChargingStation *station)
@@ -156,10 +199,11 @@ static void prepare_simulation(ChargingStation *station)
 /* Start one thread. The new thread runs charge_vehicle(). */
 static void start_vehicle_thread(ChargingStation *station, int index)
 {
-    void *arg = make_charge_arg(station, station->vehicles[index].id);
+    charge_args[index].station = station;
+    charge_args[index].index = index;
 
-    if (arg == NULL ||
-        pthread_create(&vehicle_threads[index], NULL, charge_vehicle, arg) != 0) {
+    if (pthread_create(&vehicle_threads[index], NULL, charge_vehicle,
+                       &charge_args[index]) != 0) {
         printf("Could not start a vehicle thread. Closing the program.\n");
         exit(1);
     }
