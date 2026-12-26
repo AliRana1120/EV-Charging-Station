@@ -156,9 +156,9 @@ int load_sample_vehicles(ChargingStation *station)
 
 void print_vehicle(const Vehicle *v)
 {
-    printf("  ID %-2d | %-9s | %-10s | req %2d | left %2d | pri %2d | eff %2d | wait %2ds | power %2d%s\n",
+    printf("| %-4d | %-10s | %-10s | %8d | %9d | %8d | %9d | %7d | %7d | %-10s |\n",
            v->id,
-           v->is_emergency ? "EMERGENCY" : "normal",
+           v->is_emergency ? "EMERGENCY" : "NORMAL",
            status_name(v->status),
            v->charging_requirement,
            v->remaining,
@@ -166,16 +166,46 @@ void print_vehicle(const Vehicle *v)
            v->effective_priority,
            v->waiting_time,
            v->allocated_power,
-           v->preempted ? " | PREEMPTED" : "");
+           v->preempted ? "PREEMPTED" : "-");
 }
 
 void print_all_vehicles(ChargingStation *station)
 {
-    printf("\n--- Vehicles (%d / %d) ---\n", station->total_vehicles, MAX_VEHICLES);
+    printf("\n");
+    printf("================================================================================================================\n");
+    printf("                                      EV CHARGING STATION - VEHICLE DASHBOARD\n");
+    printf("================================================================================================================\n");
+
+    printf(" Registered Vehicles: %d / %d\n",
+           station->total_vehicles, MAX_VEHICLES);
+
+    printf("----------------------------------------------------------------------------------------------------------------\n");
+
     if (station->total_vehicles == 0) {
-        printf("  No vehicles registered.\n");
+        printf("\n                    No vehicles registered yet!\n\n");
+        printf("================================================================================================================\n");
         return;
     }
-    for (int i = 0; i < station->total_vehicles; i++)
+
+    printf("| %-4s | %-10s | %-10s | %8s | %9s | %8s | %9s | %7s | %7s | %-10s |\n",
+           "ID",
+           "TYPE",
+           "STATUS",
+           "REQUIRED",
+           "REMAINING",
+           "PRIORITY",
+           "EFF.PRI",
+           "WAIT(s)",
+           "POWER",
+           "REMARK");
+
+    printf("----------------------------------------------------------------------------------------------------------------\n");
+
+    for (int i = 0; i < station->total_vehicles; i++) {
         print_vehicle(&station->vehicles[i]);
+    }
+
+    printf("----------------------------------------------------------------------------------------------------------------\n");
+    printf(" Total Registered Vehicles: %d\n", station->total_vehicles);
+    printf("================================================================================================================\n\n");
 }
