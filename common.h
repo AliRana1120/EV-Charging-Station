@@ -13,6 +13,7 @@
 #define MAX_VEHICLES        15
 #define MAX_PORTS           4
 #define DEFAULT_POWER       100
+#define MAX_PORT_POWER      25
 #define TIME_QUANTUM        2
 #define AGING_INTERVAL      2
 #define EMERGENCY_PRIORITY  10

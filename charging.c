@@ -8,9 +8,10 @@
 /* ---------- Connection to Section 3 (resource management) ----------
  *
  * The charging cycle and the display use Section 3 only through these
- * functions. If Section 3 changes, only this block needs to be updated.
+ * functions. prepare_simulation() also calls reset_resources() directly.
  *
- * Section 4 needs three functions from resource.h:
+ * Section 4 needs these functions from resource.h:
+ *   reset_resources()     frees all ports and power before a new run
  *   allocate_resources()  shares the power between the charging vehicles
  *   release_port()        frees one port
  *   redistribute_power()  shares the power again after a vehicle leaves
@@ -260,12 +261,11 @@ static void prepare_simulation(ChargingStation *station)
     pthread_mutex_lock(&station->lock);
 
     station->completed_count = 0;
-    station->occupied_ports = 0;
     station->service_log_count = 0;
     station->rr_cursor = 0;
-    station->available_power = station->total_power;
     station->arrival_counter = station->total_vehicles;
     station->simulation_running = 1;
+    reset_resources(station);
 
     for (int i = 0; i < station->total_vehicles; i++) {
         Vehicle *v = &station->vehicles[i];
@@ -274,7 +274,6 @@ static void prepare_simulation(ChargingStation *station)
         v->waiting_time = 0;
         v->arrival_seq = i + 1;
         v->status = STATUS_IDLE;
-        v->allocated_power = 0;
         v->preempted = 0;
         v->service_count = 0;
         v->effective_priority = v->priority;
