@@ -175,8 +175,13 @@ static void start_simulation(ChargingStation *station, int ask_emergency)
     printf("\nStarting %s with %d vehicles and %d ports...\n",
            policy_name(station->policy), station->total_vehicles, MAX_PORTS);
 
+    int registered = station->total_vehicles;
+
     run_simulation(station, inject_emergency);
     print_summary(station);
+
+    /* An emergency vehicle added during the run belongs only to that run. */
+    station->total_vehicles = registered;
 }
 
 static void reset_station(ChargingStation *station)

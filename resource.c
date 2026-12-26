@@ -11,7 +11,9 @@
  * time and one change could be lost.
  */
 
-/* Free all ports and power before a new run. */
+/* Set the port and power numbers back to their starting values before a new
+ * run. The semaphore needs no reset, because every vehicle gives its port back
+ * before its thread ends. */
 void reset_resources(ChargingStation *station)
 {
     station->occupied_ports = 0;
