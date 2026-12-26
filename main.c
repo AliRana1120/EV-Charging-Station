@@ -151,16 +151,6 @@ static void print_summary(ChargingStation *station)
     }
 }
 
-static int waiting_count_locked(ChargingStation *station)
-{
-    int n = 0;
-    for (int i = 0; i < station->total_vehicles; i++) {
-        if (station->vehicles[i].status == STATUS_WAITING)
-            n++;
-    }
-    return n;
-}
-
 static void start_simulation(ChargingStation *station, int ask_emergency)
 {
     if (station->total_vehicles == 0) {
@@ -180,84 +170,10 @@ static void start_simulation(ChargingStation *station, int ask_emergency)
         }
     }
 
-    pthread_t vehicle_threads[MAX_VEHICLES];
-    pthread_t sched_tid;
-    int started = station->total_vehicles;
-
-    pthread_mutex_lock(&station->lock);
-    station->completed_count = 0;
-    station->occupied_ports = 0;
-    station->service_log_count = 0;
-    station->available_power = station->total_power;
-    station->simulation_running = 1;
-    for (int i = 0; i < station->total_vehicles; i++) {
-        Vehicle *v = &station->vehicles[i];
-        v->remaining = v->charging_requirement;
-        v->waiting_time = 0;
-        v->status = STATUS_IDLE;
-        v->allocated_power = 0;
-        v->preempted = 0;
-        v->service_count = 0;
-        v->effective_priority = v->priority;
-    }
-    pthread_mutex_unlock(&station->lock);
-
     printf("\nStarting %s with %d vehicles and %d ports...\n",
-           policy_name(station->policy), started, MAX_PORTS);
+           policy_name(station->policy), station->total_vehicles, MAX_PORTS);
 
-    for (int i = 0; i < started; i++) {
-        void *arg = make_charge_arg(station, station->vehicles[i].id);
-        if (!arg || pthread_create(&vehicle_threads[i], NULL, charge_vehicle, arg) != 0) {
-            printf("Failed to start vehicle thread %d.\n", station->vehicles[i].id);
-            free(arg);
-            return;
-        }
-    }
-
-    for (int tries = 0; tries < 50; tries++) {
-        pthread_mutex_lock(&station->lock);
-        int ready = waiting_count_locked(station) == started;
-        pthread_mutex_unlock(&station->lock);
-        if (ready)
-            break;
-        usleep(20000);
-    }
-
-    if (pthread_create(&sched_tid, NULL, scheduler_thread, station) != 0) {
-        printf("Failed to start scheduler thread.\n");
-        return;
-    }
-
-    pthread_t emergency_tid;
-    int emergency_started = 0;
-
-    if (inject_emergency) {
-        sleep(3);
-
-        pthread_mutex_lock(&station->lock);
-        int index = add_vehicle_ex(station, 99, 4, EMERGENCY_PRIORITY, 1);
-        pthread_mutex_unlock(&station->lock);
-
-        if (index >= 0) {
-            void *arg = make_charge_arg(station, 99);
-            if (arg && pthread_create(&emergency_tid, NULL, charge_vehicle, arg) == 0)
-                emergency_started = 1;
-            else
-                free(arg);
-        }
-    }
-
-    pthread_join(sched_tid, NULL);
-
-    for (int i = 0; i < started; i++)
-        pthread_join(vehicle_threads[i], NULL);
-    if (emergency_started)
-        pthread_join(emergency_tid, NULL);
-
-    pthread_mutex_lock(&station->lock);
-    station->simulation_running = 0;
-    pthread_mutex_unlock(&station->lock);
-
+    run_simulation(station, inject_emergency);
     print_summary(station);
 }
 
